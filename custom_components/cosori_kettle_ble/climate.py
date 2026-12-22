@@ -150,25 +150,14 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
         return HVACAction.OFF
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set target temperature.
-
-        If the temperature is within 1 degree C (~2 deg F) of a preset mode,
-        use that mode. Otherwise use MY_TEMP mode.
-        """
+        """Set target temperature using MyBrew mode."""
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
 
-        temp_f = int(temperature)
+        temp_f = round(temperature)
 
-        # Find the closest mode temperature within 2 degrees F (approximately 1 degree C)
-        mode = MODE_MY_TEMP
-        for kettle_mode, preset_temp in MODE_TEMPS.items():
-            if abs(temp_f - preset_temp) <= 2:
-                mode = kettle_mode
-                temp_f = preset_temp  # Use the exact preset temperature
-                break
-
-        await self.coordinator.async_set_mode(mode, temp_f, 0)
+        await self.coordinator.async_set_my_temp(temp_f)
+        await self.coordinator.async_set_mode(MODE_MY_TEMP, temp_f, 0)
         await self.coordinator.async_request_refresh()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:

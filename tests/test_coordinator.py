@@ -10,9 +10,14 @@ from custom_components.cosori_kettle_ble.const import (
     CHAR_TX_UUID,
     DOMAIN,
     MESSAGE_HEADER_TYPE,
+    MODE_MY_TEMP,
     PROTOCOL_VERSION_V1,
     SERVICE_UUID,
     UPDATE_INTERVAL,
+)
+from custom_components.cosori_kettle_ble.cosori_kettle.exceptions import (
+    DeviceDisconnectedError,
+    InvalidAcknowledgementError,
 )
 from custom_components.cosori_kettle_ble.cosori_kettle.protocol import (
     ExtendedStatus,
@@ -274,21 +279,33 @@ class TestCoordinatorConnection:
         await coordinator._disconnect()
 
 
+@pytest.fixture
+def mock_status_replies(coordinator, mock_cosori_client, sample_status_payload):
+    """Deliver a valid status frame before a status request completes."""
+    async def send_status(*, wait_for_ack=True):
+        coordinator._frame_handler(Frame(ACK_HEADER_TYPE, 1, bytes(sample_status_payload)))
+
+    mock_cosori_client.send_status_request.side_effect = send_status
+    return send_status
+
+
 class TestCoordinatorAsyncUpdateData:
     """Test _async_update_data method."""
 
     @pytest.mark.asyncio
-    async def test_async_update_data_requests_status(self, coordinator, mock_cosori_client):
+    async def test_async_update_data_requests_status(self, coordinator, mock_cosori_client, mock_status_replies):
         """Test that async_update_data requests status."""
         coordinator._client = mock_cosori_client
-        coordinator.data = {"stage": 0}
+        result = await coordinator._async_update_data()
 
-        with patch.object(coordinator, "_send_frame", new_callable=AsyncMock):
-            result = await coordinator._async_update_data()
-            assert result == coordinator.data
+        assert result == coordinator.data
+        assert result["temperature"] == 92
+        mock_cosori_client.send_status_request.assert_awaited_once_with(wait_for_ack=True)
 
     @pytest.mark.asyncio
-    async def test_async_update_data_connects_if_disconnected(self, coordinator, mock_ble_device, mock_bleak_client, mock_cosori_client):
+    async def test_async_update_data_connects_if_disconnected(
+        self, coordinator, mock_ble_device, mock_cosori_client, mock_status_replies
+    ):
         """Test that async_update_data reconnects if disconnected."""
         from custom_components.cosori_kettle_ble.cosori_kettle.client import DeviceInfo
 
@@ -313,7 +330,7 @@ class TestCoordinatorAsyncUpdateData:
             result = await coordinator._async_update_data()
 
             assert coordinator._client == mock_cosori_client
-            assert result == {}
+            assert result["temperature"] == 92
 
     @pytest.mark.asyncio
     async def test_async_update_data_handles_connection_failure(self, coordinator):
@@ -330,7 +347,9 @@ class TestCoordinatorAsyncUpdateData:
         assert raised.value.retry_after == 300
 
     @pytest.mark.asyncio
-    async def test_async_update_data_lock_prevents_concurrent_access(self, coordinator, mock_cosori_client):
+    async def test_async_update_data_lock_prevents_concurrent_access(
+        self, coordinator, mock_cosori_client, mock_status_replies
+    ):
         """Test that lock prevents concurrent update data calls."""
         coordinator._client = mock_cosori_client
         coordinator.data = {}
@@ -341,6 +360,7 @@ class TestCoordinatorAsyncUpdateData:
             nonlocal call_count
             call_count += 1
             await asyncio.sleep(0.1)
+            await mock_status_replies(wait_for_ack=wait_for_ack)
 
         mock_cosori_client.send_status_request.side_effect = slow_send_status
 
@@ -353,24 +373,19 @@ class TestCoordinatorAsyncUpdateData:
         # Both should complete but the second should wait for the first
         assert call_count == 2
 
-    @pytest.mark.parametrize("poll_error", ["timeout", "disconnect"])
     @pytest.mark.asyncio
     async def test_async_update_data_retries_after_five_minutes(
-        self, coordinator, mock_cosori_client, poll_error
+        self, coordinator, mock_cosori_client, mock_status_replies
     ):
-        """Wait five minutes after a poll failure and resume polling after recovery."""
-        from bleak.exc import BleakError
+        """Back off after a link loss during HELLO, then resume normal polling."""
         from homeassistant.helpers.update_coordinator import UpdateFailed
 
         coordinator._client = mock_cosori_client
-        coordinator.data = {"temperature": 72, "stage": 0}
-        error = TimeoutError("ACK timeout") if poll_error == "timeout" else BleakError("Connection lost")
-        mock_cosori_client.send_status_request.side_effect = [error, None, None]
 
         with patch.object(
-            coordinator, "_disconnect", new_callable=AsyncMock
+            coordinator, "_disconnect", wraps=coordinator._disconnect
         ) as mock_disconnect, patch.object(
-            coordinator, "_connect", new_callable=AsyncMock
+            coordinator, "_connect", side_effect=DeviceDisconnectedError("Link lost during HELLO")
         ) as mock_connect, patch(
             "custom_components.cosori_kettle_ble.coordinator.monotonic", return_value=1000
         ) as clock:
@@ -386,15 +401,61 @@ class TestCoordinatorAsyncUpdateData:
 
             assert waiting.value.retry_after == 1
             mock_connect.assert_awaited_once()
-            mock_cosori_client.send_status_request.assert_awaited_once()
+            mock_cosori_client.send_status_request.assert_not_awaited()
 
+            mock_connect.side_effect = None
+            coordinator._client = mock_cosori_client
             clock.return_value = 1300
             assert await coordinator._async_update_data() == coordinator.data
             clock.return_value = 1315
             assert await coordinator._async_update_data() == coordinator.data
 
         assert mock_connect.await_count == 3
-        assert mock_cosori_client.send_status_request.await_count == 3
+        assert mock_cosori_client.send_status_request.await_count == 2
+
+    @pytest.mark.parametrize(
+        "poll_error",
+        [TimeoutError("ACK timeout"), InvalidAcknowledgementError("ACK mismatch"), None],
+        ids=["no-ack", "wrong-ack", "ack-without-status"],
+    )
+    @pytest.mark.asyncio
+    async def test_poll_requires_fresh_status(
+        self, coordinator, mock_cosori_client, mock_status_replies, poll_error
+    ):
+        """Keep the live link while status is fresh, then back off if it goes stale."""
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        coordinator._client = mock_cosori_client
+        with patch("custom_components.cosori_kettle_ble.coordinator.monotonic", return_value=0) as clock:
+            await coordinator._async_update_data()
+            mock_cosori_client.send_status_request.side_effect = poll_error
+
+            clock.return_value = 20
+            assert await coordinator._async_update_data() == coordinator.data
+            mock_cosori_client.disconnect.assert_not_awaited()
+
+            clock.return_value = 30
+            with pytest.raises(UpdateFailed, match="No recent valid kettle status") as failed:
+                await coordinator._async_update_data()
+
+        assert failed.value.retry_after == 300
+        mock_cosori_client.disconnect.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_ack_without_status_cannot_reuse_data_from_old_connection(
+        self, coordinator, mock_cosori_client, mock_status_replies
+    ):
+        """Require new status before treating a replacement connection as available."""
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        coordinator._client = mock_cosori_client
+        await coordinator._async_update_data()
+        await coordinator._disconnect()
+        coordinator._client = mock_cosori_client
+        mock_cosori_client.send_status_request.side_effect = None
+
+        with pytest.raises(UpdateFailed, match="No recent valid kettle status"):
+            await coordinator._async_update_data()
 
 
 class TestCoordinatorSendFrame:
@@ -927,7 +988,9 @@ class TestCoordinatorIntegration:
                 mock_set.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_reconnection_on_update(self, coordinator, mock_ble_device, mock_bleak_client, mock_cosori_client):
+    async def test_reconnection_on_update(
+        self, coordinator, mock_ble_device, mock_cosori_client, mock_status_replies
+    ):
         """Test that update reconnects when disconnected."""
         from custom_components.cosori_kettle_ble.cosori_kettle.client import DeviceInfo
 
@@ -954,7 +1017,49 @@ class TestCoordinatorIntegration:
             result = await coordinator._async_update_data()
 
             assert coordinator._client == mock_cosori_client
-            assert result == {}
+            assert result["temperature"] == 92
+
+    @pytest.mark.asyncio
+    async def test_mybrew_temperature_and_stop_do_not_interleave(self, coordinator, mock_cosori_client):
+        """Finish both MyBrew writes before a later queued stop command runs."""
+        coordinator._client = mock_cosori_client
+        save_started = asyncio.Event()
+        finish_save = asyncio.Event()
+        stop_requested = asyncio.Event()
+
+        async def save_temperature(temperature):
+            save_started.set()
+            await finish_save.wait()
+
+        async def request_stop():
+            stop_requested.set()
+            await coordinator.async_stop_heating()
+
+        mock_cosori_client.send_set_my_temp.side_effect = save_temperature
+
+        async with asyncio.TaskGroup() as commands:
+            commands.create_task(coordinator.async_set_mybrew_temperature(180))
+            await save_started.wait()
+            commands.create_task(request_stop())
+            await stop_requested.wait()
+            finish_save.set()
+
+        assert mock_cosori_client.mock_calls == [
+            call.send_set_my_temp(180),
+            call.send_set_mode(MODE_MY_TEMP, 180, 0),
+            call.send_stop(),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_mybrew_save_error_does_not_start_heating(self, coordinator, mock_cosori_client):
+        """Skip selecting MyBrew if saving the temperature fails."""
+        coordinator._client = mock_cosori_client
+        mock_cosori_client.send_set_my_temp.side_effect = TimeoutError("Could not save MyBrew")
+
+        with pytest.raises(TimeoutError, match="Could not save MyBrew"):
+            await coordinator.async_set_mybrew_temperature(180)
+
+        mock_cosori_client.send_set_mode.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_multiple_commands_in_sequence(self, coordinator, mock_cosori_client):

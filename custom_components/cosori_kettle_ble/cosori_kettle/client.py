@@ -13,7 +13,7 @@ from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 
-from .exceptions import ProtocolError
+from .exceptions import DeviceDisconnectedError, InvalidAcknowledgementError, ProtocolError
 from .protocol import (
     ACK_HEADER_TYPE,
     CMD_CTRL,
@@ -161,14 +161,19 @@ class CosoriKettleBLEClient:
 
     async def disconnect(self) -> None:
         """Disconnect from the device."""
-        if self._client and self._client.is_connected:
-            try:
-                await self._client.stop_notify(CHAR_RX_UUID)
-                await self._client.disconnect()
-            except BleakError as err:
-                _LOGGER.debug("Error during disconnect: %s", err)
-        self._client = None
-        self._connected = False
+        client = self._client
+        try:
+            if client and client.is_connected:
+                try:
+                    await client.stop_notify(CHAR_RX_UUID)
+                finally:
+                    if client.is_connected:
+                        await client.disconnect()
+        except BleakError as err:
+            _LOGGER.debug("Error during disconnect: %s", err)
+        finally:
+            self._client = None
+            self._connected = False
 
     async def read_device_info(
         self, *, allow_temporary_connection: bool = True
@@ -322,7 +327,7 @@ class CosoriKettleBLEClient:
                 sent_cmd = frame.payload[:4]
                 ack_cmd = ack_payload[:4]
                 if sent_cmd != ack_cmd:
-                    raise ValueError(
+                    raise InvalidAcknowledgementError(
                         f"ACK command mismatch: sent {sent_cmd.hex()}, got {ack_cmd.hex()}"
                     )
 
@@ -367,7 +372,7 @@ class CosoriKettleBLEClient:
             ValueError: If ACK validation fails
         """
         if not self.is_connected:
-            raise RuntimeError("Not connected to device")
+            raise DeviceDisconnectedError("Not connected to device")
 
         async with self._lock:
             # Build packet

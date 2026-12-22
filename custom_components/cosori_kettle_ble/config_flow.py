@@ -14,7 +14,7 @@ from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 
-from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, DOMAIN, SERVICE_UUID
+from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, DOMAIN, SERVICE_UUID, SETUP_RETRY_DEADLINES
 from .cosori_kettle.exceptions import (
     DeviceNotInPairingModeError,
     InvalidRegistrationKeyError,
@@ -64,6 +64,13 @@ class CosoriKettleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._update_entry = self._get_reconfigure_entry()
         self._selected_address = self._update_entry.data[CONF_DEVICE_ID]
         return await self.async_step_pairing_mode()
+
+    def _reload_with_validated_key(self, entry: ConfigEntry, registration_key_hex: str) -> ConfigFlowResult:
+        """Reload immediately after the flow validates the new registration key."""
+        self.hass.data.get(SETUP_RETRY_DEADLINES, {}).pop(entry.entry_id, None)
+        return self.async_update_reload_and_abort(
+            entry, data_updates={CONF_REGISTRATION_KEY: registration_key_hex}
+        )
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -171,10 +178,7 @@ class CosoriKettleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await kettle.disconnect()
 
                 if self._update_entry:
-                    return self.async_update_reload_and_abort(
-                        self._update_entry,
-                        data_updates={CONF_REGISTRATION_KEY: registration_key.hex()},
-                    )
+                    return self._reload_with_validated_key(self._update_entry, registration_key.hex())
                 return self.async_create_entry(
                     title=self._discovery_info.name or "Cosori Kettle"
                     if self._discovery_info
@@ -239,10 +243,7 @@ class CosoriKettleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             pass  # If we get here, key is valid
 
                         if self._update_entry:
-                            return self.async_update_reload_and_abort(
-                                self._update_entry,
-                                data_updates={CONF_REGISTRATION_KEY: registration_key_hex},
-                            )
+                            return self._reload_with_validated_key(self._update_entry, registration_key_hex)
                         return self.async_create_entry(
                             title=self._discovery_info.name or "Cosori Kettle"
                             if self._discovery_info
@@ -311,10 +312,7 @@ class CosoriKettleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         pass  # If we get here, key is valid
 
                     if self._update_entry:
-                        return self.async_update_reload_and_abort(
-                            self._update_entry,
-                            data_updates={CONF_REGISTRATION_KEY: registration_key.hex()},
-                        )
+                        return self._reload_with_validated_key(self._update_entry, registration_key.hex())
                     return self.async_create_entry(
                         title=self._discovery_info.name or "Cosori Kettle"
                         if self._discovery_info

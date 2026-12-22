@@ -156,8 +156,7 @@ class CosoriKettleClimate(CoordinatorEntity[CosoriKettleCoordinator], ClimateEnt
 
         temp_f = round(temperature)
 
-        await self.coordinator.async_set_my_temp(temp_f)
-        await self.coordinator.async_set_mode(MODE_MY_TEMP, temp_f, 0)
+        await self.coordinator.async_set_mybrew_temperature(temp_f)
         await self.coordinator.async_request_refresh()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:

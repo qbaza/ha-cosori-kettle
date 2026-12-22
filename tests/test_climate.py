@@ -1,6 +1,6 @@
 """Tests for the climate platform module."""
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from homeassistant.components.climate import (
     PRESET_NONE,
     ClimateEntity,
@@ -252,10 +252,7 @@ class TestCosoriKettleClimateSetTemperature:
         """Save the rounded temperature and select MyBrew."""
         await climate_entity.async_set_temperature(temperature=requested_temperature)
 
-        mock_coordinator.async_set_my_temp.assert_awaited_once_with(mybrew_temperature)
-        mock_coordinator.async_set_mode.assert_awaited_once_with(
-            MODE_MY_TEMP, mybrew_temperature, 0
-        )
+        mock_coordinator.async_set_mybrew_temperature.assert_awaited_once_with(mybrew_temperature)
         mock_coordinator.async_request_refresh.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -263,8 +260,7 @@ class TestCosoriKettleClimateSetTemperature:
         """Test that missing temperature kwarg doesn't call coordinator."""
         await climate_entity.async_set_temperature()
 
-        mock_coordinator.async_set_my_temp.assert_not_called()
-        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_set_mybrew_temperature.assert_not_called()
         mock_coordinator.async_request_refresh.assert_not_called()
 
 
@@ -523,14 +519,14 @@ class TestCosoriKettleClimateEdgeCases:
         """Test setting temperature to None doesn't call coordinator."""
         await climate_entity.async_set_temperature(temperature=None)
 
-        mock_coordinator.async_set_mode.assert_not_called()
+        mock_coordinator.async_set_mybrew_temperature.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_set_temperature_with_zero(self, climate_entity, mock_coordinator):
         """Test setting temperature to zero calls coordinator with 0."""
         await climate_entity.async_set_temperature(temperature=0)
 
-        mock_coordinator.async_set_mode.assert_called_once_with(MODE_MY_TEMP, 0, 0)
+        mock_coordinator.async_set_mybrew_temperature.assert_awaited_once_with(0)
 
     @pytest.mark.asyncio
     async def test_multiple_set_temperature_calls(self, climate_entity, mock_coordinator):
@@ -539,7 +535,9 @@ class TestCosoriKettleClimateEdgeCases:
         await climate_entity.async_set_temperature(temperature=200)
         await climate_entity.async_set_temperature(temperature=212)
 
-        assert mock_coordinator.async_set_mode.call_count == 3
+        assert mock_coordinator.async_set_mybrew_temperature.await_args_list == [
+            call(180), call(200), call(212)
+        ]
         assert mock_coordinator.async_request_refresh.call_count == 3
 
     @pytest.mark.asyncio

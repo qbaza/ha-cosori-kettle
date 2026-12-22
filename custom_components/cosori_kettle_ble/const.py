@@ -74,4 +74,6 @@ CONF_REGISTRATION_KEY: Final = "registration_key"
 
 # Update interval and retry settings
 UPDATE_INTERVAL: Final = 15  # seconds
+STATUS_MAX_AGE: Final = 2 * UPDATE_INTERVAL  # seconds
 RECONNECT_INTERVAL: Final = 300  # seconds
+SETUP_RETRY_DEADLINES: Final = f"{DOMAIN}_setup_retry_deadlines"

@@ -23,12 +23,14 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .const import (
     ACK_HEADER_TYPE,
     DOMAIN,
+    MODE_MY_TEMP,
     PROTOCOL_VERSION_V1,
     RECONNECT_INTERVAL,
+    STATUS_MAX_AGE,
     UPDATE_INTERVAL,
 )
 from .cosori_kettle.client import CosoriKettleBLEClient
-from .cosori_kettle.exceptions import ProtocolError
+from .cosori_kettle.exceptions import DeviceDisconnectedError, InvalidAcknowledgementError, ProtocolError
 from .cosori_kettle.protocol import (
     CMD_CTRL,
     CMD_POLL,
@@ -69,6 +71,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._registration_key = registration_key
         self._lock = asyncio.Lock()
         self._reconnect_after = 0.0
+        self._last_status_at: float | None = None
 
         # Device information
         self._hw_version: str | None = None
@@ -140,6 +143,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._client and self._client.is_connected:
             return
 
+        self._last_status_at = None
         _LOGGER.debug("Connecting to %s", self._ble_device.address)
 
         try:
@@ -204,12 +208,14 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _disconnect(self) -> None:
         """Disconnect from the device."""
-        if self._client:
-            try:
+        try:
+            if self._client:
                 await self._client.disconnect()
-            except BleakError as err:
-                _LOGGER.debug("Error during disconnect: %s", err)
+        except BleakError as err:
+            _LOGGER.debug("Error during disconnect: %s", err)
+        finally:
             self._client = None
+            self._last_status_at = None
 
     @callback
     def _frame_handler(self, frame: Frame) -> None:
@@ -246,6 +252,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _update_data_from_status(self, status: ExtendedStatus) -> None:
         """Update coordinator data from extended status."""
+        self._last_status_at = monotonic()
         self.async_set_updated_data({
             "stage": status.stage,
             "mode": status.mode,
@@ -315,6 +322,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data.setdefault("on_base", False)
         data.setdefault("baby_formula_enabled", False)
 
+        self._last_status_at = monotonic()
         self.async_set_updated_data(data)
 
         # If state changed (not just temperature), request full status immediately
@@ -338,7 +346,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self._client.send_status_request(wait_for_ack=True)
             except asyncio.TimeoutError:
                 _LOGGER.debug("Timeout requesting full status after state change")
-            except BleakError as err:
+            except (BleakError, DeviceDisconnectedError, InvalidAcknowledgementError) as err:
                 _LOGGER.debug("Error requesting full status: %s", err)
 
     async def _send_hello(self) -> None:
@@ -386,10 +394,23 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             try:
                 await self._connect()
-                await self._client.send_status_request(wait_for_ack=True)
-            except (BleakError, asyncio.TimeoutError, ProtocolError, UpdateFailed) as err:
-                await self._disconnect()
+                try:
+                    await self._client.send_status_request(wait_for_ack=True)
+                except (asyncio.TimeoutError, InvalidAcknowledgementError) as err:
+                    _LOGGER.debug("No valid ACK for the scheduled status request: %s", err)
+
+                if not self._client.is_connected:
+                    raise DeviceDisconnectedError("Disconnected while polling for status")
+                if (
+                    self._last_status_at is None
+                    or monotonic() - self._last_status_at >= STATUS_MAX_AGE
+                ):
+                    raise UpdateFailed("No recent valid kettle status")
+            except (
+                BleakError, DeviceDisconnectedError, InvalidAcknowledgementError, ProtocolError, UpdateFailed
+            ) as err:
                 self._reconnect_after = monotonic() + RECONNECT_INTERVAL
+                await self._disconnect()
                 raise UpdateFailed(
                     f"Kettle connection failed: {err}",
                     retry_after=RECONNECT_INTERVAL,
@@ -407,6 +428,12 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Set my temp."""
         async with self._lock:
             await self._client.send_set_my_temp(temp_f)
+
+    async def async_set_mybrew_temperature(self, temp_f: int) -> None:
+        """Save the MyBrew temperature and select it as one serialized command."""
+        async with self._lock:
+            await self._client.send_set_my_temp(temp_f)
+            await self._client.send_set_mode(MODE_MY_TEMP, temp_f, 0)
 
     async def async_set_baby_formula(self, enabled: bool) -> None:
         """Set baby formula mode."""

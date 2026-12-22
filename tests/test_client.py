@@ -2,11 +2,16 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch, call
 import pytest
+from bleak.exc import BleakError
 
 from custom_components.cosori_kettle_ble.cosori_kettle.client import (
     CosoriKettleBLEClient,
     CHAR_RX_UUID,
     CHAR_TX_UUID,
+)
+from custom_components.cosori_kettle_ble.cosori_kettle.exceptions import (
+    DeviceDisconnectedError,
+    InvalidAcknowledgementError,
 )
 from custom_components.cosori_kettle_ble.cosori_kettle.protocol import (
     ACK_HEADER_TYPE,
@@ -158,6 +163,18 @@ class TestConnectionAndDisconnection:
         assert client.is_connected is False
 
     @pytest.mark.asyncio
+    async def test_disconnect_even_if_stopping_notifications_fails(self, client, mock_bleak_client):
+        """Release the underlying BLE connection despite a notification cleanup error."""
+        client._client = mock_bleak_client
+        client._connected = True
+        mock_bleak_client.stop_notify.side_effect = BleakError("Cannot stop notifications")
+
+        await client.disconnect()
+
+        mock_bleak_client.disconnect.assert_awaited_once()
+        assert not client.is_connected
+
+    @pytest.mark.asyncio
     async def test_on_disconnect_callback(self, client, disconnected_callback, mock_bleak_client):
         """Test that disconnection callback is called."""
         with patch(
@@ -248,7 +265,7 @@ class TestSendFrame:
         """Test sending frame when not connected raises error."""
         frame = Frame(frame_type=0x22, seq=0x03, payload=b"\x01\x81\xD1\x00")
 
-        with pytest.raises(RuntimeError, match="Not connected"):
+        with pytest.raises(DeviceDisconnectedError, match="Not connected"):
             await client.send_frame(frame)
 
     @pytest.mark.asyncio
@@ -372,7 +389,7 @@ class TestWaitForAck:
         # Simulate ACK with wrong command
         ack_future.set_result(b"\x02\x81\x00\x00\x00")
 
-        with pytest.raises(ValueError, match="ACK command mismatch"):
+        with pytest.raises(InvalidAcknowledgementError, match="ACK command mismatch"):
             await client._wait_for_ack(frame, ack_future)
 
     @pytest.mark.asyncio

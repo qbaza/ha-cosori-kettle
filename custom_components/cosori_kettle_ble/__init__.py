@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from time import monotonic
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
@@ -9,7 +10,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
-from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, RECONNECT_INTERVAL
+from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, RECONNECT_INTERVAL, SETUP_RETRY_DEADLINES
 from .coordinator import CosoriKettleCoordinator
 
 __version__ = "1.0.0"
@@ -23,6 +24,14 @@ PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.SWITCH,
 ]
+
+
+class KettleSetupRetry(ConfigEntryNotReady):
+    """Request a setup retry with a delay on Home Assistant versions that honor it."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -48,30 +57,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.error("Invalid registration key format in config entry")
         raise ConfigEntryNotReady("Invalid registration key format")
 
-    # Get BLE device
-    ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
-    if ble_device is None:
-        raise ConfigEntryNotReady(
-            f"Could not find Cosori Kettle with address {address}",
-            retry_after=RECONNECT_INTERVAL,
-        )
+    # Older Home Assistant versions and startup callbacks can retry early.
+    retry_deadlines: dict[str, float] = hass.data.setdefault(SETUP_RETRY_DEADLINES, {})
+    now = monotonic()
+    remaining = retry_deadlines.get(entry.entry_id, now) - now
+    if remaining > 0:
+        raise KettleSetupRetry("Waiting to reconnect to the kettle", remaining)
 
-    # Create coordinator with registration key
-    coordinator = CosoriKettleCoordinator(hass, ble_device, registration_key)
-
-    # Start coordinator
     try:
+        ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
+        if ble_device is None:
+            raise ConfigEntryNotReady(f"Could not find Cosori Kettle with address {address}")
+        coordinator = CosoriKettleCoordinator(hass, ble_device, registration_key)
         await coordinator.async_start()
-    except (ConfigEntryAuthFailed, ConfigEntryNotReady):
+    except ConfigEntryAuthFailed:
+        retry_deadlines.pop(entry.entry_id, None)
         raise
-    except Exception as err:
-        _LOGGER.error("Failed to start coordinator: %s", err)
-        raise ConfigEntryNotReady(
-            f"Failed to connect to device: {err}",
-            retry_after=RECONNECT_INTERVAL,
-        ) from err
+    except ConfigEntryNotReady as err:
+        retry_deadlines[entry.entry_id] = monotonic() + RECONNECT_INTERVAL
+        raise KettleSetupRetry(str(err), RECONNECT_INTERVAL) from err
 
-    # Store coordinator
+    retry_deadlines.pop(entry.entry_id, None)
     entry.runtime_data = coordinator
 
     # Forward to platforms
@@ -88,6 +94,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_stop()
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clear any pending setup cooldown when Home Assistant removes the entry."""
+    hass.data.get(SETUP_RETRY_DEADLINES, {}).pop(entry.entry_id, None)
 
 
 async def async_remove_config_entry_device(

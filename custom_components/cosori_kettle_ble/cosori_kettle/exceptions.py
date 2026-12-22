@@ -30,3 +30,11 @@ class DeviceNotInPairingModeError(ProtocolError):
 
 class ConnectionError(CosoriKettleError):
     """Failed to connect to device."""
+
+
+class DeviceDisconnectedError(RuntimeError):
+    """A command requires a live BLE connection."""
+
+
+class InvalidAcknowledgementError(ValueError):
+    """An acknowledgement does not match the command that was sent."""

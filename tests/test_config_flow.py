@@ -5,7 +5,12 @@ from homeassistant import data_entry_flow
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.data_entry_flow import FlowResultType
 
-from custom_components.cosori_kettle_ble.const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, SERVICE_UUID
+from custom_components.cosori_kettle_ble.const import (
+    CONF_DEVICE_ID,
+    CONF_REGISTRATION_KEY,
+    SERVICE_UUID,
+    SETUP_RETRY_DEADLINES,
+)
 from custom_components.cosori_kettle_ble.config_flow import CosoriKettleConfigFlow
 
 
@@ -301,14 +306,22 @@ class TestReconfigure:
 
     @pytest.mark.asyncio
     async def test_reconfigure_updates_entry_on_pair(self, mock_config_flow):
-        """Test that successful pairing during reconfigure updates the config entry."""
+        """Successful pairing updates the entry and clears its setup cooldown before reload."""
         mock_entry = MagicMock()
+        mock_entry.entry_id = "kettle"
         mock_entry.data = {CONF_DEVICE_ID: "AA:BB:CC:DD:EE:FF"}
         mock_config_flow._update_entry = mock_entry
         mock_config_flow._selected_address = "AA:BB:CC:DD:EE:FF"
         mock_config_flow._discovery_info = None
 
         mock_ble_device = MagicMock()
+        retry_deadlines = {mock_entry.entry_id: 300, "other-kettle": 300}
+        mock_config_flow.hass.data[SETUP_RETRY_DEADLINES] = retry_deadlines
+
+        def reload_entry(entry, *, data_updates):
+            assert entry.entry_id not in retry_deadlines
+            assert retry_deadlines == {"other-kettle": 300}
+            return {"type": FlowResultType.ABORT, "reason": "reauth_successful"}
 
         with patch(
             "custom_components.cosori_kettle_ble.config_flow.bluetooth.async_ble_device_from_address",
@@ -320,7 +333,7 @@ class TestReconfigure:
         ) as mock_update:
             mock_kettle = AsyncMock()
             mock_kettle_cls.return_value = mock_kettle
-            mock_update.return_value = {"type": FlowResultType.ABORT, "reason": "reauth_successful"}
+            mock_update.side_effect = reload_entry
 
             await mock_config_flow.async_step_pair_device(user_input={})
 

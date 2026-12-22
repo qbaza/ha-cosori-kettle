@@ -137,21 +137,29 @@ class TestCoordinatorStartStop:
     """Test async_start and async_stop methods."""
 
     @pytest.mark.asyncio
-    async def test_async_start_connects_and_refreshes(self, coordinator, mock_hass):
-        """Test that async_start connects and does initial refresh."""
-        with patch.object(coordinator, "_connect", new_callable=AsyncMock) as mock_connect, \
-             patch.object(coordinator, "async_config_entry_first_refresh", new_callable=AsyncMock) as mock_refresh:
+    async def test_async_start_refreshes(self, coordinator):
+        """Let the first refresh own the initial connection attempt."""
+        with patch.object(
+            coordinator, "_connect", new_callable=AsyncMock
+        ) as mock_connect, patch.object(
+            coordinator, "async_config_entry_first_refresh", new_callable=AsyncMock
+        ) as mock_refresh:
             await coordinator.async_start()
-            mock_connect.assert_called_once()
-            mock_refresh.assert_called_once()
+            mock_connect.assert_not_called()
+            mock_refresh.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_async_start_handles_connection_error(self, coordinator):
-        """Test that async_start propagates connection errors."""
-        with patch.object(coordinator, "_connect", new_callable=AsyncMock) as mock_connect:
-            mock_connect.side_effect = Exception("Connection failed")
-            with pytest.raises(Exception, match="Connection failed"):
-                await coordinator.async_start()
+    async def test_async_start_propagates_setup_failure(self, coordinator):
+        """Preserve the setup failure raised by the first refresh."""
+        from homeassistant.exceptions import ConfigEntryNotReady
+
+        setup_failure = ConfigEntryNotReady("Connection failed")
+        with patch.object(
+            coordinator, "async_config_entry_first_refresh", side_effect=setup_failure
+        ), pytest.raises(ConfigEntryNotReady) as raised:
+            await coordinator.async_start()
+
+        assert raised.value is setup_failure
 
     @pytest.mark.asyncio
     async def test_async_stop_disconnects(self, coordinator):
@@ -308,51 +316,18 @@ class TestCoordinatorAsyncUpdateData:
             assert result == {}
 
     @pytest.mark.asyncio
-    async def test_async_update_data_handles_bleak_error(self, coordinator, mock_cosori_client):
-        """Test async_update_data handles BleakError by attempting reconnection.
-
-        Bluetooth errors should trigger reconnection attempts. If all attempts
-        fail, the device becomes unavailable by raising UpdateFailed.
-        """
+    async def test_async_update_data_handles_connection_failure(self, coordinator):
+        """Schedule the next attempt after a single failed connection."""
         from bleak.exc import BleakError
         from homeassistant.helpers.update_coordinator import UpdateFailed
 
-        coordinator._client = mock_cosori_client
-        mock_cosori_client.send_status_request.side_effect = BleakError("Connection lost")
+        with patch.object(
+            coordinator, "_connect", side_effect=BleakError("Cannot reconnect")
+        ) as mock_connect, pytest.raises(UpdateFailed, match="Cannot reconnect") as raised:
+            await coordinator._async_update_data()
 
-        # Mock reconnection methods to fail
-        with patch.object(coordinator, '_disconnect', new_callable=AsyncMock) as mock_disconnect, \
-             patch.object(coordinator, '_connect', new_callable=AsyncMock, side_effect=BleakError("Cannot reconnect")) as mock_connect, \
-             patch('asyncio.sleep', new_callable=AsyncMock):
-
-            with pytest.raises(UpdateFailed, match="Failed to reconnect"):
-                await coordinator._async_update_data()
-
-            # Should have tried to reconnect 3 times
-            assert mock_disconnect.call_count == 3
-            assert mock_connect.call_count == 3
-
-    @pytest.mark.asyncio
-    async def test_async_update_data_handles_timeout(self, coordinator, mock_cosori_client):
-        """Test async_update_data handles ACK timeout with retry logic.
-
-        First timeout triggers retry after 5s delay. If retry also times out,
-        device remains available and returns existing data.
-        """
-        coordinator._client = mock_cosori_client
-        coordinator.data = {"temperature": 72, "stage": 0}
-        mock_cosori_client.send_status_request.side_effect = asyncio.TimeoutError("ACK timeout")
-
-        # Mock sleep to avoid actual delay
-        with patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            # Should not raise UpdateFailed, just return existing data after retry
-            result = await coordinator._async_update_data()
-            assert result == {"temperature": 72, "stage": 0}
-
-            # Should have called sleep for 5s delay before retry
-            mock_sleep.assert_any_call(5)
-            # Should have tried twice (initial + retry)
-            assert mock_cosori_client.send_status_request.call_count == 2
+        mock_connect.assert_awaited_once()
+        assert raised.value.retry_after == 300
 
     @pytest.mark.asyncio
     async def test_async_update_data_lock_prevents_concurrent_access(self, coordinator, mock_cosori_client):
@@ -378,67 +353,48 @@ class TestCoordinatorAsyncUpdateData:
         # Both should complete but the second should wait for the first
         assert call_count == 2
 
+    @pytest.mark.parametrize("poll_error", ["timeout", "disconnect"])
     @pytest.mark.asyncio
-    async def test_async_update_data_timeout_retry_succeeds(self, coordinator, mock_cosori_client):
-        """Test ACK timeout retry succeeds on second attempt."""
-        coordinator._client = mock_cosori_client
-        coordinator.data = {"temperature": 72, "stage": 0}
-
-        # First call times out, second succeeds
-        timeout_count = [0]
-
-        async def send_with_timeout(wait_for_ack=True):
-            timeout_count[0] += 1
-            if timeout_count[0] == 1:
-                raise asyncio.TimeoutError("ACK timeout")
-            # Second attempt succeeds (no exception)
-
-        mock_cosori_client.send_status_request.side_effect = send_with_timeout
-
-        # Mock sleep to avoid actual delay
-        with patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
-            # Should succeed on retry
-            result = await coordinator._async_update_data()
-            assert result == {"temperature": 72, "stage": 0}
-
-            # Should have called sleep for retry delay
-            mock_sleep.assert_any_call(5)
-            # Should have tried twice (initial + successful retry)
-            assert mock_cosori_client.send_status_request.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_async_update_data_reconnect_succeeds(self, coordinator, mock_cosori_client):
-        """Test successful reconnection after BleakError."""
+    async def test_async_update_data_retries_after_five_minutes(
+        self, coordinator, mock_cosori_client, poll_error
+    ):
+        """Wait five minutes after a poll failure and resume polling after recovery."""
         from bleak.exc import BleakError
+        from homeassistant.helpers.update_coordinator import UpdateFailed
 
         coordinator._client = mock_cosori_client
         coordinator.data = {"temperature": 72, "stage": 0}
+        error = TimeoutError("ACK timeout") if poll_error == "timeout" else BleakError("Connection lost")
+        mock_cosori_client.send_status_request.side_effect = [error, None, None]
 
-        # First call fails with BleakError
-        call_count = [0]
+        with patch.object(
+            coordinator, "_disconnect", new_callable=AsyncMock
+        ) as mock_disconnect, patch.object(
+            coordinator, "_connect", new_callable=AsyncMock
+        ) as mock_connect, patch(
+            "custom_components.cosori_kettle_ble.coordinator.monotonic", return_value=1000
+        ) as clock:
+            with pytest.raises(UpdateFailed) as failed:
+                await coordinator._async_update_data()
 
-        async def send_with_error(wait_for_ack=True):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                raise BleakError("Connection lost")
-            # After reconnect, succeeds
+            assert failed.value.retry_after == 300
+            mock_disconnect.assert_awaited_once()
 
-        mock_cosori_client.send_status_request.side_effect = send_with_error
+            clock.return_value = 1299
+            with pytest.raises(UpdateFailed) as waiting:
+                await coordinator._async_update_data()
 
-        # Mock reconnection methods to succeed
-        with patch.object(coordinator, '_disconnect', new_callable=AsyncMock) as mock_disconnect, \
-             patch.object(coordinator, '_connect', new_callable=AsyncMock) as mock_connect, \
-             patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
+            assert waiting.value.retry_after == 1
+            mock_connect.assert_awaited_once()
+            mock_cosori_client.send_status_request.assert_awaited_once()
 
-            # Should succeed after reconnection
-            result = await coordinator._async_update_data()
-            assert result == {"temperature": 72, "stage": 0}
+            clock.return_value = 1300
+            assert await coordinator._async_update_data() == coordinator.data
+            clock.return_value = 1315
+            assert await coordinator._async_update_data() == coordinator.data
 
-            # Should have disconnected and reconnected once
-            assert mock_disconnect.call_count == 1
-            assert mock_connect.call_count == 1
-            # Should have tried sending twice (initial + after reconnect)
-            assert mock_cosori_client.send_status_request.call_count == 2
+        assert mock_connect.await_count == 3
+        assert mock_cosori_client.send_status_request.await_count == 3
 
 
 class TestCoordinatorSendFrame:

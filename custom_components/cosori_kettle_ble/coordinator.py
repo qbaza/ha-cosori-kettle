@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import logging
+from time import monotonic
 from typing import Any
 
 from bleak.backends.device import BLEDevice
@@ -21,17 +22,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import (
     ACK_HEADER_TYPE,
-    ACK_TIMEOUT_RETRY_DELAY,
     DOMAIN,
-    MAX_RECONNECT_ATTEMPTS,
     PROTOCOL_VERSION_V1,
+    RECONNECT_INTERVAL,
     UPDATE_INTERVAL,
 )
 from .cosori_kettle.client import CosoriKettleBLEClient
-from .cosori_kettle.exceptions import (
-    InvalidRegistrationKeyError,
-    ProtocolError,
-)
+from .cosori_kettle.exceptions import ProtocolError
 from .cosori_kettle.protocol import (
     CMD_CTRL,
     CMD_POLL,
@@ -71,6 +68,7 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._protocol_version = PROTOCOL_VERSION_V1
         self._registration_key = registration_key
         self._lock = asyncio.Lock()
+        self._reconnect_after = 0.0
 
         # Device information
         self._hw_version: str | None = None
@@ -128,8 +126,6 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_start(self) -> None:
         """Start the coordinator."""
         try:
-            await self._connect()
-            # Do initial update
             await self.async_config_entry_first_refresh()
         except Exception as err:
             _LOGGER.error("Failed to start coordinator: %s", err)
@@ -164,8 +160,11 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 disconnected_callback=self._on_disconnect,
             )
 
-            # Read device info BEFORE connecting (uses temporary client internally)
-            device_info = await self._client.read_device_info()
+            # Reuse the active connection for device information and login.
+            await self._client.connect(retry=False)
+            device_info = await self._client.read_device_info(
+                allow_temporary_connection=False
+            )
             self._hw_version = device_info.hardware_version
             self._sw_version = device_info.software_version
             self._model_number = device_info.model_number
@@ -174,9 +173,6 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             # Update protocol version on client if detected
             self._client.set_protocol_version(device_info.protocol_version)
-
-            # Now connect for actual communication
-            await self._client.connect()
 
             # Send hello
             await self._send_hello()
@@ -189,14 +185,13 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._protocol_version,
             )
 
-        except ConfigEntryAuthFailed:
-            # Re-raise auth failures to trigger reconfiguration flow
-            await self._disconnect()
-            raise
         except (BleakError, asyncio.TimeoutError) as err:
             _LOGGER.error("Failed to connect: %s", err)
             await self._disconnect()
             raise UpdateFailed(f"Failed to connect: {err}") from err
+        except (Exception, asyncio.CancelledError):
+            await self._disconnect()
+            raise
 
     def _on_disconnect(self) -> None:
         """Handle disconnection.
@@ -354,8 +349,9 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         try:
             await self._client.send_hello()
-        except InvalidRegistrationKeyError as err:
-            _LOGGER.error("Invalid registration key: %s", err)
+        except ProtocolError as err:
+            if err.status_code != 1:
+                raise
             raise ConfigEntryAuthFailed(
                 "Registration key is invalid. Please reconfigure the integration."
             ) from err
@@ -382,70 +378,25 @@ class CosoriKettleCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed(f"Failed to send frame: {err}") from err
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Poll the device for status."""
+        """Poll the kettle, with one attempt per reconnect interval after a failure."""
         async with self._lock:
+            retry_after = self._reconnect_after - monotonic()
+            if retry_after > 0:
+                raise UpdateFailed("Waiting to reconnect to the kettle", retry_after=retry_after)
+
             try:
-                # Ensure connection
-                if not self._client or not self._client.is_connected:
-                    await self._connect()
-
-                # Request status and wait for ACK
+                await self._connect()
                 await self._client.send_status_request(wait_for_ack=True)
+            except (BleakError, asyncio.TimeoutError, ProtocolError, UpdateFailed) as err:
+                await self._disconnect()
+                self._reconnect_after = monotonic() + RECONNECT_INTERVAL
+                raise UpdateFailed(
+                    f"Kettle connection failed: {err}",
+                    retry_after=RECONNECT_INTERVAL,
+                ) from err
 
-                # Return current data (updated via notification handler)
-                return self.data or {}
-
-            except asyncio.TimeoutError as err:
-                # ACK timeout - retry once after delay
-                _LOGGER.warning(
-                    "ACK timeout during status request, retrying in %ds: %s",
-                    ACK_TIMEOUT_RETRY_DELAY,
-                    err
-                )
-
-                # Wait before retry
-                await asyncio.sleep(ACK_TIMEOUT_RETRY_DELAY)
-
-                try:
-                    # Retry the status request
-                    await self._client.send_status_request(wait_for_ack=True)
-                    _LOGGER.info("Retry successful after ACK timeout")
-                    return self.data or {}
-                except asyncio.TimeoutError:
-                    # Second timeout - log but still keep device available
-                    _LOGGER.warning("ACK timeout on retry, will try again on next update")
-                    return self.data or {}
-                except BleakError as retry_err:
-                    # Connection lost during retry
-                    _LOGGER.error("Bluetooth error during retry: %s", retry_err)
-                    raise UpdateFailed(f"Bluetooth error: {retry_err}") from retry_err
-
-            except BleakError as err:
-                # Bluetooth error - attempt reconnection
-                _LOGGER.error("Bluetooth error during update: %s", err)
-
-                # Try to reconnect
-                for attempt in range(1, MAX_RECONNECT_ATTEMPTS + 1):
-                    _LOGGER.info("Reconnection attempt %d/%d", attempt, MAX_RECONNECT_ATTEMPTS)
-                    try:
-                        await self._disconnect()
-                        await asyncio.sleep(1)  # Brief delay before reconnect
-                        await self._connect()
-                        _LOGGER.info("Successfully reconnected on attempt %d", attempt)
-                        # Try to get status after reconnecting
-                        await self._client.send_status_request(wait_for_ack=True)
-                        return self.data or {}
-                    except (BleakError, asyncio.TimeoutError) as reconnect_err:
-                        _LOGGER.warning(
-                            "Reconnection attempt %d failed: %s",
-                            attempt,
-                            reconnect_err
-                        )
-                        if attempt == MAX_RECONNECT_ATTEMPTS:
-                            # All attempts failed
-                            raise UpdateFailed(
-                                f"Failed to reconnect after {MAX_RECONNECT_ATTEMPTS} attempts"
-                            ) from err
+            self._reconnect_after = 0.0
+            return self.data or {}
 
     async def async_set_mode(self, mode: int, temp_f: int, hold_time: int) -> None:
         """Set heating mode."""

@@ -9,7 +9,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
-from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY
+from .const import CONF_DEVICE_ID, CONF_REGISTRATION_KEY, RECONNECT_INTERVAL
 from .coordinator import CosoriKettleCoordinator
 
 __version__ = "1.0.0"
@@ -51,7 +51,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Get BLE device
     ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
     if ble_device is None:
-        raise ConfigEntryNotReady(f"Could not find Cosori Kettle with address {address}")
+        raise ConfigEntryNotReady(
+            f"Could not find Cosori Kettle with address {address}",
+            retry_after=RECONNECT_INTERVAL,
+        )
 
     # Create coordinator with registration key
     coordinator = CosoriKettleCoordinator(hass, ble_device, registration_key)
@@ -59,12 +62,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Start coordinator
     try:
         await coordinator.async_start()
-    except ConfigEntryAuthFailed:
-        # Key is invalid - requires reconfiguration
+    except (ConfigEntryAuthFailed, ConfigEntryNotReady):
         raise
     except Exception as err:
         _LOGGER.error("Failed to start coordinator: %s", err)
-        raise ConfigEntryNotReady(f"Failed to connect to device: {err}") from err
+        raise ConfigEntryNotReady(
+            f"Failed to connect to device: {err}",
+            retry_after=RECONNECT_INTERVAL,
+        ) from err
 
     # Store coordinator
     entry.runtime_data = coordinator

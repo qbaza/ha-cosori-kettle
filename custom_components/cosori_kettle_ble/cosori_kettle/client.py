@@ -118,22 +118,28 @@ class CosoriKettleBLEClient:
         """Set the protocol version (e.g., after auto-detection)."""
         self._protocol_version = version
 
-    async def connect(self) -> None:
-        """Connect to the device."""
+    async def connect(self, *, retry: bool = True) -> None:
+        """Connect to the device, optionally using the Bluetooth retry connector."""
         if self._connected:
             return
 
         _LOGGER.debug("Connecting to %s", self._ble_device.address)
 
         try:
-            from bleak_retry_connector import establish_connection
+            if retry:
+                from bleak_retry_connector import establish_connection
 
-            self._client = await establish_connection(
-                BleakClient,
-                self._ble_device,
-                self._ble_device.address,
-                disconnected_callback=self._on_disconnect,
-            )
+                self._client = await establish_connection(
+                    BleakClient,
+                    self._ble_device,
+                    self._ble_device.address,
+                    disconnected_callback=self._on_disconnect,
+                )
+            else:
+                self._client = BleakClient(
+                    self._ble_device, disconnected_callback=self._on_disconnect
+                )
+                await self._client.connect()
 
             # Subscribe to notifications
             await self._client.start_notify(CHAR_RX_UUID, self._notification_handler)
@@ -164,11 +170,13 @@ class CosoriKettleBLEClient:
         self._client = None
         self._connected = False
 
-    async def read_device_info(self) -> DeviceInfo:
+    async def read_device_info(
+        self, *, allow_temporary_connection: bool = True
+    ) -> DeviceInfo:
         """Read device information from BLE Device Information Service.
 
         Can be called before or after connecting. If not connected, creates
-        a temporary BleakClient to read the info.
+        a temporary BleakClient to read the info when allowed.
 
         Returns:
             DeviceInfo with hardware version, software version, model number,
@@ -179,6 +187,9 @@ class CosoriKettleBLEClient:
             client = self._client
             should_disconnect = False
         else:
+            if not allow_temporary_connection:
+                raise BleakError("Disconnected before reading device information")
+
             # Create temporary BleakClient
             from bleak_retry_connector import establish_connection
 

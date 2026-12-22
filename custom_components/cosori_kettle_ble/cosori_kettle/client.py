@@ -139,7 +139,12 @@ class CosoriKettleBLEClient:
                 self._client = BleakClient(
                     self._ble_device, disconnected_callback=self._on_disconnect
                 )
-                await self._client.connect()
+                try:
+                    await self._client.connect()
+                except (BrokenPipeError, EOFError, KeyError) as err:
+                    # The retry connector treats these transport and BlueZ service errors as transient.
+                    detail = str(err) or "no details"
+                    raise BleakError(f"{type(err).__name__}: {detail}") from err
 
             # Subscribe to notifications
             await self._client.start_notify(CHAR_RX_UUID, self._notification_handler)

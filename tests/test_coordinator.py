@@ -346,6 +346,50 @@ class TestCoordinatorAsyncUpdateData:
         mock_connect.assert_awaited_once()
         assert raised.value.retry_after == 300
 
+    @pytest.mark.parametrize(
+        "backend_error",
+        [BrokenPipeError("D-Bus disconnected"), EOFError(), KeyError("org.bluez.GattService1")],
+        ids=["broken-pipe", "eof", "stale-bluez-service"],
+    )
+    @pytest.mark.asyncio
+    async def test_backend_connect_error_waits_five_minutes(
+        self, coordinator, mock_ble_device, mock_bleak_client, backend_error
+    ):
+        """Apply the cooldown to transient errors from the actual BLE client path."""
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        mock_bleak_client.is_connected = False
+        mock_bleak_client.connect.side_effect = backend_error
+        with (
+            patch(
+                "custom_components.cosori_kettle_ble.coordinator.bluetooth.async_ble_device_from_address",
+                return_value=mock_ble_device,
+            ),
+            patch(
+                "custom_components.cosori_kettle_ble.cosori_kettle.client.BleakClient",
+                return_value=mock_bleak_client,
+            ),
+            patch("custom_components.cosori_kettle_ble.coordinator.monotonic", return_value=1000) as clock,
+        ):
+            with pytest.raises(UpdateFailed, match=type(backend_error).__name__) as failed:
+                await coordinator._async_update_data()
+
+            assert failed.value.retry_after == 300
+            clock.return_value = 1015
+            with pytest.raises(UpdateFailed, match="Waiting to reconnect") as waiting:
+                await coordinator._async_update_data()
+
+            assert waiting.value.retry_after == 285
+            mock_bleak_client.connect.assert_awaited_once()
+
+            clock.return_value = 1300
+            with pytest.raises(UpdateFailed) as failed_again:
+                await coordinator._async_update_data()
+
+            assert failed_again.value.retry_after == 300
+            assert mock_bleak_client.connect.await_count == 2
+            mock_bleak_client.start_notify.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_async_update_data_lock_prevents_concurrent_access(
         self, coordinator, mock_cosori_client, mock_status_replies
